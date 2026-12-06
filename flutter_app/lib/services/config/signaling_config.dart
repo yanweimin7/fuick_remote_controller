@@ -1,8 +1,10 @@
-/// MQTT 信令配置。
+/// 信令与传输配置。
 ///
-/// 全部字段可由构建方通过 `--dart-define` 覆盖，避免把部署参数写死在代码里：
+/// 传输选择（`SIGNALING_TRANSPORT`）与 MQTT 会合参数都可由构建方通过
+/// `--dart-define` 覆盖，避免把部署参数写死在代码里：
 /// ```
 /// flutter build apk \
+///   --dart-define=SIGNALING_TRANSPORT=hybrid \
 ///   --dart-define=MQTT_HOST=broker.example.com \
 ///   --dart-define=MQTT_PORT=8883 \
 ///   --dart-define=MQTT_TLS=true \
@@ -11,6 +13,26 @@
 /// ```
 class SignalingConfig {
   const SignalingConfig._();
+
+  /// 信令传输选择。
+  ///
+  /// - `hybrid`（默认）：局域网优先 + MQTT 跨网兜底；
+  /// - `mqtt`：仅跨网会合（兼容旧部署）；
+  /// - `lan`：仅 mDNS + 直连 WebSocket（完全断网可用）；
+  /// - `manual`：二维码/复制粘贴交换 SDP（M5 接入后可用）。
+  ///
+  /// 用 `--dart-define=SIGNALING_TRANSPORT=lan|mqtt|hybrid` 切换。
+  static const String transport = String.fromEnvironment(
+    'SIGNALING_TRANSPORT',
+    defaultValue: 'hybrid',
+  );
+
+  /// 局域网信令 WebSocket 端口。
+  ///
+  /// 固定端口便于手动输入 IP；被占用时 transport 会自动改用随机端口，
+  /// 并通过 mDNS TXT 广播实际端口。
+  static const int lanPort =
+      int.fromEnvironment('LAN_PORT', defaultValue: 47890);
 
   /// 默认 broker。
   ///

@@ -33,13 +33,23 @@ const APP_JS = path.join(FLUTTER_APP, "assets", "js");
 const DEMO_ROOT = path.resolve(JS_UI, "..", "..", "fuickjs_demo");
 const DEMO_JS = path.join(DEMO_ROOT, "js");
 const DEMO_APP_JS = path.join(DEMO_ROOT, "app", "assets", "js");
-const DEMO_KEY = path.join(
-  DEMO_JS,
+const PACK_BUNDLE = path.join(DEMO_JS, "tools", "bundle", "pack-bundle.js");
+
+/**
+ * AnyLink 的签名私钥必须与 flutter_app/lib/offline_bootstrap.dart 里的
+ * signingPubB64 配对。当前用的是 fuick_pass 的密钥，不是 demo 的密钥 ——
+ * 用错密钥会让端上验签失败并静默回落到 assets/js 直读。
+ */
+const ANYLINK_KEY = path.resolve(
+  JS_UI,
+  "..",
+  "..",
+  "fuick_pass",
+  "js",
   "tools",
   "bundle",
   "bundle_signing_key.pem",
 );
-const PACK_BUNDLE = path.join(DEMO_JS, "tools", "bundle", "pack-bundle.js");
 
 /** 必须与 flutter_app/lib/splash_page.dart 的 appName 一致 */
 const BUNDLE_NAME = "anylink_controller";
@@ -135,7 +145,7 @@ function landBuiltinPackage(assetsJs, zipPath, args, zipSha256) {
 /* ── 主流程 ───────────────────────────────────────────────────────── */
 function main() {
   const args = parseArgs();
-  const key = args.key || DEMO_KEY;
+  const key = args.key || ANYLINK_KEY;
 
   // esbuild 的 outfile；同时是 flutter_app/assets/js 下的产物
   const bundleJs = path.join(DIST, `${BUNDLE_NAME}.js`);
@@ -147,7 +157,7 @@ function main() {
     console.error(
       "找不到签名私钥:",
       key,
-      "（demo 工程请先 cd fuickjs_demo/js && npm run bundle:keys）",
+      "（必须与 offline_bootstrap.dart 的 signingPubB64 配对）",
     );
     process.exit(1);
   }

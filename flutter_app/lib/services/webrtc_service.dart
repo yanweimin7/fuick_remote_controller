@@ -7,12 +7,14 @@ import 'package:fuickjs_flutter/core/service/base_fuick_service.dart';
 import 'package:fuickjs_flutter/core/service/native_event_service.dart';
 import 'package:fuickjs_flutter/core/service/native_services.dart';
 
+import '../domain/session/session_state.dart';
 import 'capture/capture_coordinator.dart';
 import 'config/rtc_config.dart';
 import 'control_service.dart';
 import 'peer/peer_session.dart';
 import 'peer/stream_registry.dart';
 import 'screen_capture_service.dart';
+import 'session/remote_session.dart';
 import '../widgets/rtc_video_view_wrapper.dart';
 
 typedef SignalingCallback = void Function(Map<String, dynamic> data);
@@ -38,12 +40,6 @@ class WebRTCService extends BaseFuickService {
 
   void setPeerDeviceId(String? id) => _peerDeviceId = id;
 
-  final List<void Function()> _sessionEndedListeners = [];
-
-  /// 会话异常终止时通知订阅方（目前只有 SignalingService 用来释放 _busy）。
-  void addSessionEndedListener(void Function() cb) =>
-      _sessionEndedListeners.add(cb);
-
   /// 兼容旧调用点：未指定 streamId 时取首路远端流
   MediaStream? get remoteStream => StreamRegistry.instance.firstRemote;
 
@@ -61,7 +57,11 @@ class WebRTCService extends BaseFuickService {
     });
 
     registerAsyncMethod('stopCall', (args) async {
-      await stopCall();
+      // 所有面向 JS 的停止入口都先走会话终止，确保采集/FGS/信令占用
+      // 与通知对端是一次原子操作。没有活动会话时再兜底做一次底层清理，
+      // 防止异常路径遗留 PeerConnection。
+      final ended = await RemoteSession().end(SessionEndReason.localStop);
+      if (!ended) await stopCall();
       return true;
     });
 
@@ -99,12 +99,18 @@ class WebRTCService extends BaseFuickService {
     _session.onData = _onDataMessage;
 
     _session.onRemoteStream = (streamId, stream) {
-      if (_session.isCaller) {
-        _emitConnectedState('connected');
-      }
+      // 流到达不代表控制通道就绪，connected 统一由 DataChannel open 触发。
+      // 这里之前也发一次，导致控制端收到重复 connected。
     };
 
     _session.onDataChannelOpen = () {
+      // DataChannel 打开才算会话可用：取消拨号超时并把状态推进到 active。
+      // 会话可能已在这条回调排队期间结束（cancel / 超时），此时不能再向
+      // UI 发 connected，否则控制页会覆盖掉「连接已中断」的错误提示。
+      if (!RemoteSession().markActive()) {
+        debugPrint('WebRTCService: 会话已结束，忽略 DataChannel open');
+        return;
+      }
       if (_session.isCaller) {
         _emitConnectedState('connected');
       } else {
@@ -112,19 +118,10 @@ class WebRTCService extends BaseFuickService {
       }
     };
 
-    // 被控端连接终止：撤掉 UI 标识 + 释放信令层的会话占用。
-    // 少了这一步，SignalingService._busy 会一直卡在 true，
-    // 之后所有 offer 都被静默丢弃，被控端再也不弹授权框。
+    // 连接终止统一交给 RemoteSession：它会发事件、停采集、释放信令占用，
+    // 不再依赖 SignalingService 在构造函数里反向注册监听。
     _session.onConnectionEnded = () {
-      if (_session.isCaller) return;
-      _emitControleeState('disconnected');
-      for (final cb in List.of(_sessionEndedListeners)) {
-        try {
-          cb();
-        } catch (e) {
-          debugPrint('WebRTCService: sessionEnded listener error: $e');
-        }
-      }
+      unawaited(RemoteSession().end(SessionEndReason.networkLost));
     };
 
     // 流就绪/移除都推给 JS，控制端据此决定渲染几路画面
@@ -159,7 +156,17 @@ class WebRTCService extends BaseFuickService {
     _session.onDataChannelOpen = callback;
   }
 
-  Future<void> startCall(bool isCaller, {String? captureMode}) async {
+  /// 新会话开始时调用：清掉上一轮残留候选，并保留本轮的早期候选。
+  ///
+  /// 被控端在等待用户授权期间就会收到主叫候选；这些候选必须先缓存，
+  /// 且不能被随后的 startCall() 清理掉，否则 answer 之后无候选可加。
+  void prepareForSession() => _session.prepareForSession();
+
+  /// 建立 PeerConnection。
+  ///
+  /// 返回 false 表示被控端所有采集源都启动失败（已自动回滚），
+  /// 调用方据此回 reject，避免主叫一直等到拨号超时。
+  Future<bool> startCall(bool isCaller, {String? captureMode}) async {
     StreamRegistry.instance.clear();
 
     // captureMode 需在 start 之前解析：主叫端靠它决定预留几路 video transceiver。
@@ -173,7 +180,7 @@ class WebRTCService extends BaseFuickService {
 
     await _session.start(isCaller: isCaller);
 
-    if (isCaller) return;
+    if (isCaller) return true;
 
     // 受控端：按 captureMode 挂载一路或多路采集源。
     //
@@ -183,9 +190,9 @@ class WebRTCService extends BaseFuickService {
     //   'camera'            → 摄像头
     //   'screen,camera'     → 双路并行（控制端渲染为两个 RTCVideoView）
     //   'webrtc'            → 旧值，等价于 'screen'
-    if (sources.isEmpty) return;
+    if (sources.isEmpty) return true;
 
-    _activeSources = sources;
+    final startedSources = <MediaSourceType>[];
 
     for (final type in sources) {
       final stream = await _capture.start(type);
@@ -196,12 +203,20 @@ class WebRTCService extends BaseFuickService {
         stream,
         _presetFor(type),
       );
+      startedSources.add(type);
     }
 
-    // 所有源都采集失败时回滚，避免留下一个无媒体的空连接
-    if (StreamRegistry.instance.local(sources.first.wireId) == null) {
+    _activeSources = List.unmodifiable(startedSources);
+
+    // 所有源都采集失败时回滚，避免留下一个无媒体的空连接。
+    // 调用方必须知道失败，否则会话会一直卡到 45s 拨号超时。
+    if (startedSources.isEmpty) {
+      debugPrint('WebRTCService: 所有采集源启动失败，回滚会话');
       await stopCall();
+      return false;
     }
+
+    return true;
   }
 
   CapturePreset _presetFor(MediaSourceType type) => switch (type) {
@@ -221,6 +236,7 @@ class WebRTCService extends BaseFuickService {
     await _capture.stop();
     await _session.close();
     StreamRegistry.instance.clear();
+    _chunkCache.clear();
     // 会话结束，解绑后所有 renderer 引用归零，此时才真正释放 texture
     RTCVideoRendererPool.instance.clear();
     _activeSources = const [];
@@ -320,14 +336,14 @@ class WebRTCService extends BaseFuickService {
   /// 归一化后为空时必须显式回 'manual' 而非 null：
   /// 受控端 UI 靠这个值判断是否要走旧的 MediaProjection 截图通道，
   /// 发 null 会让它误以为无需处理，从而永远起不到截图。
-  String? get _wireCaptureMode =>
-      _activeSources.isEmpty
-          ? CaptureMode.manual
-          : _activeSources.map((s) => s.wireId).join(',');
+  String? get _wireCaptureMode => _activeSources.isEmpty
+      ? CaptureMode.manual
+      : _activeSources.map((s) => s.wireId).join(',');
 }
 
 /// 便捷访问器，供 JS / 渲染层按 streamId 取流
-MediaStream? resolveStream(String streamId) => StreamRegistry.instance.resolve(streamId);
+MediaStream? resolveStream(String streamId) =>
+    StreamRegistry.instance.resolve(streamId);
 
 /// Android 屏幕共享需先拉起 mediaProjection 类型前台服务（14+ 强制要求）
 Future<bool> ensureScreenForegroundService() =>

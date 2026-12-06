@@ -125,8 +125,14 @@ class RtcConfig {
 
   /// 从 `--dart-define` 读取的部署期配置。
   ///
-  /// 默认值面向局域网调试；跨运营商大网必须由构建方注入 TURN，
-  /// 否则 peer 双方都在对称 NAT 之后将无法打洞。
+  /// 默认**不配任何 STUN**：同一局域网内 host candidate 直接可连，公网 STUN 只会
+  /// 增加一轮无谓的收集与超时等待（实测在 Android 模拟器上还会因为绑定 loopback
+  /// 接口而刷出大量 `UDP send ... failed with error 22`）。
+  /// 跨公网部署时再注入：
+  /// ```
+  /// --dart-define=STUN_URL=stun:your-stun:3478
+  /// ```
+  static const String stunUrl = String.fromEnvironment('STUN_URL');
   static const String turnUrl = String.fromEnvironment('TURN_URL');
   static const String turnUsername = String.fromEnvironment('TURN_USERNAME');
   static const String turnCredential = String.fromEnvironment('TURN_CREDENTIAL');
@@ -140,10 +146,11 @@ class RtcConfig {
   /// TURN server 会让 libwebrtc 反复重试认证并拖慢建连，
   /// 比不配 TURN 更糟。
   static List<Map<String, dynamic>> buildIceServers() {
-    final servers = <Map<String, dynamic>>[
-      {'urls': 'stun:stun.l.google.com:19302'},
-      {'urls': 'stun:stun1.l.google.com:19302'},
-    ];
+    final servers = <Map<String, dynamic>>[];
+
+    if (stunUrl.isNotEmpty) {
+      servers.add({'urls': stunUrl});
+    }
 
     if (hasTurn) {
       servers.add({
@@ -178,4 +185,21 @@ class RtcConfig {
   /// 12KB 为保守值：需为 JSON 包装开销与 SCTP 单帧上限留余量，
   /// 旧版按 UTF-16 码元估算长度，跨 Dart 版本不安全。
   static const int dataChannelChunkSize = 12 * 1024;
+
+  /// 是否强制软件编解码（仅排障用）。
+  ///
+  /// 默认走硬件：协商时把 H264 顶到 codec 列表首位，Android 侧由
+  /// `HardwareVideoEncoderFactory` / `WrappedVideoDecoderFactory` 提供
+  /// MediaCodec 硬编硬解。个别机型硬编有兼容性问题时，用
+  /// `--dart-define=FORCE_SW_CODEC=true` 回落软编以定位问题。
+  static const bool forceSwCodec = bool.fromEnvironment('FORCE_SW_CODEC');
+
+  /// 是否优先 H264
+  static bool get preferHardwareCodec => !forceSwCodec;
+
+  /// H264 Level 4.1 的宏块上限（MaxFS）。
+  ///
+  /// 竖屏全面屏（1080×2400 = 10200 宏块）普遍超限，必须在编码侧下采样。
+  /// 详见 [CapturePreset] 与 EncoderTuner 的整数倍降采样逻辑。
+  static const int maxH264Macroblocks = 8192;
 }

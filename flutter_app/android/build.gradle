@@ -2,6 +2,8 @@ allprojects {
     repositories {
         google()
         mavenCentral()
+        // LibADB（本机 ADB 客户端，含无线调试配对）
+        maven { url 'https://jitpack.io' }
     }
 }
 

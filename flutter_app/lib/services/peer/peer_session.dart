@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../config/rtc_config.dart';
+import 'codec_policy.dart';
 import 'encoder_tuner.dart';
 import 'stream_registry.dart';
 
@@ -22,6 +23,15 @@ class PeerSession {
   /// 在 setRemoteDescription 之前抵达的候选
   final List<RTCIceCandidate> _candidateQueue = [];
 
+  /// 被控端在授权弹框期间就会收到主叫的候选，此时还没有 PeerConnection。
+  /// start() 内部会先 close()，若不显式保留，这些候选会被清空，
+  /// 用户点「允许」后 answer 已发出却没有任何候选可用，建链随机失败。
+  bool _preserveCandidatesOnNextStart = false;
+
+  /// 当前缓存的候选数（仅测试用，验证授权期间候选不被误清）。
+  @visibleForTesting
+  int get pendingCandidateCount => _candidateQueue.length;
+
   /// streamId → sender，用于后续调参
   final Map<String, RTCRtpSender> _senders = {};
 
@@ -36,10 +46,28 @@ class PeerSession {
 
   SignalingCallback? _onSignal;
   void Function(String streamId, MediaStream stream)? _onRemoteStream;
-  void Function()? _onDataChannelOpen;
 
-  /// 连接终止（ICE disconnected/failed/closed）时回调，由上层释放会话占用。
+  /// DataChannel 打开时的监听者。
+  ///
+  /// 必须是**列表**而非单个回调：WebRTCService 要广播连接状态，ControlService
+  /// 要下发 screen_info，两者都在各自构造函数里注册。用单字段时后注册的会
+  /// 覆盖先注册的，而两个类的构造顺序又取决于 main.dart 的注册顺序 ——
+  /// 表现为「画面出来了但从没收到 screen_info」这类随注册顺序变化的诡异问题。
+  final List<void Function()> _dataChannelOpenListeners = [];
+
+  /// 连接终止（ICE failed/closed，或 disconnected 超过宽限期）时回调，
+  /// 由上层释放会话占用。
   void Function()? _onConnectionEnded;
+
+  /// ICE disconnected 可能只是网络抖动（切 Wi-Fi、短暂丢包），
+  /// 真正确认失败前留一个宽限期；期间恢复则取消终止。
+  static const Duration _disconnectedGrace = Duration(seconds: 8);
+
+  Timer? _disconnectTimer;
+
+  /// 同一次 PeerConnection 生命周期只向上抛一次终止，避免
+  /// ICE failed 后紧接着 closed 造成重复清理。
+  bool _endedNotified = false;
 
   /// 主叫端在生成 offer 前要预留的 recvonly video 路数，见 [addReceiveTransceivers]。
   int _receiveTransceiverCount = 0;
@@ -57,18 +85,38 @@ class PeerSession {
   set onRemoteStream(void Function(String, MediaStream)? cb) =>
       _onRemoteStream = cb;
 
-  set onDataChannelOpen(void Function()? cb) => _onDataChannelOpen = cb;
+  /// 追加一个 DataChannel 打开监听者（不覆盖已有监听）
+  set onDataChannelOpen(void Function()? cb) {
+    if (cb != null) _dataChannelOpenListeners.add(cb);
+  }
 
   set onConnectionEnded(void Function()? cb) => _onConnectionEnded = cb;
+
+  /// 新会话开始时调用（拨号 / 收到 offer 进入等待授权）。
+  ///
+  /// 清掉上一轮残留候选，并允许紧随其后的 [start] 保留候选：
+  /// 被控端在用户确认授权前就会收到主叫的候选，而 start() → close()
+  /// 默认会清空队列，导致 answer 发出后无候选可用、建链随机失败。
+  void prepareForSession() {
+    _candidateQueue.clear();
+    _preserveCandidatesOnNextStart = true;
+  }
 
   /// 建立 PC 并按需发起 offer。
   ///
   /// [isCaller] 为 true 时立即创建 DataChannel 并产出 offer；为 false 时等待
   /// 远端 offer、并监听 onDataChannel。
   Future<void> start({required bool isCaller}) async {
-    await close();
+    // prepareForSession() 之后、start() 之前收到的候选属于本轮会话，
+    // 必须在 close() 清理时保留下来。
+    final preserveCandidates = _preserveCandidatesOnNextStart;
+    _preserveCandidatesOnNextStart = false;
+    await close(clearCandidates: !preserveCandidates);
 
     _isCaller = isCaller;
+    // close() 会把 _endedNotified 置 true（抑制主动关闭产生的回调），
+    // 新一轮生命周期开始前必须复位。
+    _endedNotified = false;
     _pc = await createPeerConnection(
       RtcConfig.peerConnection,
       RtcConfig.videoOnlyConstraints,
@@ -82,6 +130,7 @@ class PeerSession {
     if (pc == null) return;
 
     pc.onIceCandidate = (candidate) {
+      if (!identical(pc, _pc)) return;
       _onSignal?.call({
         'type': 'candidate',
         'candidate': {
@@ -93,20 +142,35 @@ class PeerSession {
     };
 
     pc.onIceConnectionState = (state) {
+      // 旧 PeerConnection 的 closed 回调可能晚于新会话的 start() 到达；
+      // 共享的 _endedNotified 已被复位，若不校验实例会把新会话误杀。
+      if (!identical(pc, _pc)) return;
       debugPrint('PeerSession: ICE state: $state');
-      // 连接终止必须向上抛。之前这里只打日志，导致 SignalingService._busy
-      // 在会话死掉后永远是 true，之后所有 offer 都被静默丢弃，
-      // 被控端表现为"怎么都没反应"、也不会再弹授权框。
-      if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected ||
-          state == RTCIceConnectionState.RTCIceConnectionStateFailed ||
+      // 连接终止必须向上抛，否则会话占用/采集会一直挂着。
+      // 但 disconnected 可能自愈：先等宽限期，connected/completed 会取消。
+      if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+          state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        _disconnectTimer?.cancel();
+        _disconnectTimer = null;
+      } else if (state ==
+          RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        _disconnectTimer?.cancel();
+        _disconnectTimer = Timer(_disconnectedGrace, () {
+          if (!identical(pc, _pc)) return;
+          debugPrint('PeerSession: ICE disconnected 超过 '
+              '${_disconnectedGrace.inSeconds}s，判定终止');
+          _notifyConnectionEnded();
+        });
+      } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed ||
           state == RTCIceConnectionState.RTCIceConnectionStateClosed) {
-        _onConnectionEnded?.call();
+        _notifyConnectionEnded();
       }
     };
 
     pc.onConnectionState = (_) {};
 
     pc.onTrack = (event) {
+      if (!identical(pc, _pc)) return;
       debugPrint(
         '[onTrack] track=${event.track.id} kind=${event.track.kind} '
         'streams=${event.streams.length}',
@@ -119,8 +183,8 @@ class PeerSession {
 
       // 优先用对端上报的 trackId 映射；map 未到达时先按默认 id 占位，
       // 待 stream_map 到达后由 _applyRemoteTrackIndex 纠正
-      final resolved = _remoteTrackIndex[event.track.id] ??
-          MediaSourceType.screen.wireId;
+      final resolved =
+          _remoteTrackIndex[event.track.id] ?? MediaSourceType.screen.wireId;
 
       final trackId = event.track.id;
       StreamRegistry.instance.bindRemote(resolved, stream);
@@ -132,6 +196,7 @@ class PeerSession {
       unawaited(_createOffer());
     } else {
       pc.onDataChannel = (channel) {
+        if (!identical(pc, _pc)) return;
         _dataChannel = channel;
         _setupDataChannel(channel);
       };
@@ -158,7 +223,12 @@ class PeerSession {
           ),
         );
       }
-      debugPrint('PeerSession: 已预留 ${_receiveTransceiverCount} 路 recvonly video');
+      debugPrint(
+          'PeerSession: 已预留 ${_receiveTransceiverCount} 路 recvonly video');
+
+      // 必须在 createOffer 之前设定：m-line 生成后 codec 列表就固定了。
+      // 把 H264 顶到首位才能确保走 MediaCodec 硬编。
+      await CodecPolicy.apply(pc);
 
       final init = RTCDataChannelInit()..ordered = true;
       _dataChannel = await pc.createDataChannel('control', init);
@@ -167,6 +237,9 @@ class PeerSession {
 
       final offer = await pc.createOffer(RtcConfig.videoOnlyConstraints);
       await pc.setLocalDescription(offer);
+      debugPrint(
+        '[codec] 本端 offer 首选=${CodecPolicy.negotiatedVideoCodec(offer.sdp)}',
+      );
       debugPrint('[offer] 已生成 sdp，交 onSignal 发出 '
           'onSignal=${_onSignal != null}');
       _onSignal?.call({'type': 'offer', 'sdp': offer.sdp});
@@ -204,6 +277,10 @@ class PeerSession {
 
     StreamRegistry.instance.bindLocal(streamId, stream);
 
+    // 采集真实分辨率：屏幕采集会拿到物理屏幕尺寸（如 1080×2400），
+    // 远超 H264 Level 4.1 的宏块上限，需要按它计算下采样倍数。
+    final (sourceWidth, sourceHeight) = _sourceSizeOf(stream);
+
     for (final track in stream.getTracks()) {
       final sender = await pc.addTrack(track, stream);
       _senders[streamId] = sender;
@@ -212,11 +289,57 @@ class PeerSession {
 
       switch (MediaSourceType.fromWireId(streamId)) {
         case MediaSourceType.screen:
-          await EncoderTuner.tuneScreen(sender, preset);
+          await EncoderTuner.tuneScreen(
+            sender,
+            preset,
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+          );
         case MediaSourceType.camera:
           await EncoderTuner.tuneCamera(sender, preset);
       }
     }
+  }
+
+  /// 从流的 video track settings 读采集分辨率。
+  ///
+  /// 实测 Android 的 getDisplayMedia 返回的 track 上，`getSettings()` 往往
+  /// 不含 width/height，直接返回 1.0 的下采样倍数会让 1080×2400 原样进编码器，
+  /// 超出 H264 Level 4.1 的宏块上限。因此补一层回退：
+  /// MediaProjection 采集的就是物理屏幕，用 Flutter 视图的物理尺寸近似即可
+  /// （仅在分屏 / 折叠屏场景下有偏差）。
+  (int?, int?) _sourceSizeOf(MediaStream stream) {
+    try {
+      final tracks = stream.getVideoTracks();
+      if (tracks.isNotEmpty) {
+        final settings = tracks.first.getSettings();
+        final width = settings['width'];
+        final height = settings['height'];
+        if (width is num && height is num && width > 0 && height > 0) {
+          return (width.toInt(), height.toInt());
+        }
+      }
+    } catch (e) {
+      debugPrint('PeerSession: track settings 读取失败: $e');
+    }
+
+    try {
+      final views = PlatformDispatcher.instance.views;
+      if (views.isNotEmpty) {
+        final size = views.first.physicalSize;
+        if (size.width > 0 && size.height > 0) {
+          debugPrint(
+            'PeerSession: track 未上报尺寸，回退物理视图 '
+            '${size.width.toInt()}x${size.height.toInt()}',
+          );
+          return (size.width.toInt(), size.height.toInt());
+        }
+      }
+    } catch (e) {
+      debugPrint('PeerSession: 物理视图尺寸读取失败: $e');
+    }
+
+    return (null, null);
   }
 
   /// 运行时调整已挂载流的编码参数（如分辨率档位变化）
@@ -249,15 +372,33 @@ class PeerSession {
     }
 
     if (type == 'offer') {
-      await _pc!.setRemoteDescription(RTCSessionDescription(data['sdp'], 'offer'));
+      await _pc!
+          .setRemoteDescription(RTCSessionDescription(data['sdp'], 'offer'));
       await _flushCandidates();
+
+      debugPrint(
+        '[codec] 对端 offer 首选=${CodecPolicy.negotiatedVideoCodec(data['sdp'] as String?)}',
+      );
+
+      // 回答也要设偏好：否则本端可能按对端的 VP8 优先顺序回 answer，
+      // 采集端仍在软编。必须在 createAnswer 之前。
+      await CodecPolicy.apply(_pc!);
 
       final answer = await _pc!.createAnswer(RtcConfig.videoOnlyConstraints);
       await _pc!.setLocalDescription(answer);
+      debugPrint(
+        '[codec] 本端 answer 首选=${CodecPolicy.negotiatedVideoCodec(answer.sdp)}',
+      );
       _onSignal?.call({'type': 'answer', 'sdp': answer.sdp});
     } else if (type == 'answer') {
-      await _pc!.setRemoteDescription(RTCSessionDescription(data['sdp'], 'answer'));
+      await _pc!
+          .setRemoteDescription(RTCSessionDescription(data['sdp'], 'answer'));
       await _flushCandidates();
+      // 这一行是判断「是否真的走了硬编」的第一手证据：
+      // 若这里打印 VP8，说明 H264 优先没生效，编码正在软件实现上跑。
+      debugPrint(
+        '[codec] 最终协商=${CodecPolicy.negotiatedVideoCodec(data['sdp'] as String?)}',
+      );
     } else if (type == 'candidate') {
       final candidate = _parseCandidate(data['candidate']);
       if (await _pc!.getRemoteDescription() != null) {
@@ -298,9 +439,10 @@ class PeerSession {
 
   void _setupDataChannel(RTCDataChannel channel) {
     channel.onDataChannelState = (state) {
+      if (!identical(channel, _dataChannel)) return;
       debugPrint('PeerSession: data channel state: $state '
           'isOpen=${state == RTCDataChannelState.RTCDataChannelOpen} '
-          'hasCb=${_onDataChannelOpen != null}');
+          'listeners=${_dataChannelOpenListeners.length}');
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
         // 受控端把自己的 trackId 映射上报给控制端
         if (!_isCaller && _localTrackIndex.isNotEmpty) {
@@ -309,11 +451,18 @@ class PeerSession {
             'map': _localTrackIndex,
           })));
         }
-        _onDataChannelOpen?.call();
+        for (final listener in List.of(_dataChannelOpenListeners)) {
+          try {
+            listener();
+          } catch (e) {
+            debugPrint('PeerSession: dataChannelOpen listener error: $e');
+          }
+        }
       }
     };
 
     channel.onMessage = (RTCDataChannelMessage message) {
+      if (!identical(channel, _dataChannel)) return;
       if (message.isBinary) return;
       onData?.call(message.text);
     };
@@ -402,7 +551,8 @@ class PeerSession {
     for (final receiver in receivers) {
       final trackId = receiver.track?.id;
       if (trackId == null) continue;
-      final streamId = _remoteTrackIndex[trackId] ?? MediaSourceType.screen.wireId;
+      final streamId =
+          _remoteTrackIndex[trackId] ?? MediaSourceType.screen.wireId;
 
       try {
         final reports = await receiver.getStats();
@@ -435,7 +585,23 @@ class PeerSession {
         _ => null,
       };
 
-  Future<void> close() async {
+  /// 向上报告一次连接终止（同一次生命周期只报一次）。
+  void _notifyConnectionEnded() {
+    if (_endedNotified) return;
+    _endedNotified = true;
+    _disconnectTimer?.cancel();
+    _disconnectTimer = null;
+    debugPrint('PeerSession: connection ended → 通知上层');
+    _onConnectionEnded?.call();
+  }
+
+  Future<void> close({bool clearCandidates = true}) async {
+    _disconnectTimer?.cancel();
+    _disconnectTimer = null;
+    // 主动 close 会触发 ICE closed 回调；先置位，避免把本端清理
+    // 误判成异常终止、再走一轮 RemoteSession.end。
+    _endedNotified = true;
+
     try {
       await _dataChannel?.close();
       _dataChannel = null;
@@ -451,7 +617,11 @@ class PeerSession {
 
     _pc = null;
     _senders.clear();
-    _candidateQueue.clear();
+    // start() 重建 PC 时可能要求保留本轮候选；真正结束会话时必须清空。
+    if (clearCandidates) {
+      _candidateQueue.clear();
+      _preserveCandidatesOnNextStart = false;
+    }
     _localTrackIndex.clear();
     _remoteTrackIndex.clear();
     _streamsByTrackId.clear();

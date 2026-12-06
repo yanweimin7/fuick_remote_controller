@@ -2,8 +2,8 @@
   "packages": [
     {
       "name": "anylink_controller",
-      "version": "1.0.0",
-      "sha256": "b8ae9dd8b12c8952039cd5a534c6fe06bc71f05a1c49cf7aaed88999acdb7bef",
+      "version": "1.0.3",
+      "sha256": "dabb0c207a8f9190c32ac277307f937197abe3020478de43940c3a9a3a230321",
       "minAppVersion": "1.0.0",
       "label": "AnyLink",
       "initialRoute": "/"

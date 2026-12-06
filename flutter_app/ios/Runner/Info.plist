@@ -30,6 +30,10 @@
 	<string>Microphone permission is required for audio calling.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Local network permission is required for P2P connection.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_anylink._tcp</string>
+	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

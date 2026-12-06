@@ -30,6 +30,12 @@ target 'Runner' do
   use_frameworks!
 
   flutter_install_all_macos_pods File.dirname(File.realpath(__FILE__))
+
+  # WebRTC-SDK 的 podspec 在 CocoaPods CDN 上会被 301 到 cdn.jsdelivr.net，
+  # 而该域名在本机网络下 TLS 握手失败，导致 pod install 无法解析依赖。
+  # 这里改用本地 podspec（内容取自 CocoaPods/Specs，source 仍指向 GitHub Release）。
+  pod 'WebRTC-SDK', :podspec => 'WebRTC-SDK.podspec.json'
+
   target 'RunnerTests' do
     inherit! :search_paths
   end

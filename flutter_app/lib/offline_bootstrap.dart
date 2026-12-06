@@ -19,7 +19,8 @@ class AnyLinkOfflineBootstrap {
 
   /// Ed25519 bundle 签名公钥（base64 原始 32 字节）。
   ///
-  /// 与 `fuickjs_demo/js/tools/bundle/bundle_signing_key.pem` 配对。
+  /// 与 `fuick_pass/js/tools/bundle/bundle_signing_key.pem` 配对
+  /// （不是 demo 的密钥；demo 私钥签出的包在这里验签会失败）。
   /// 重新生成密钥后必须同步更新此常量 + [signingKeyId]，否则引擎会拒绝
   /// 所有包并回落到内置 assets。
   ///
@@ -40,7 +41,6 @@ class AnyLinkOfflineBootstrap {
 
   static OfflineConfig buildConfig() => OfflineConfig(
         envGetter: () => kDebugMode ? 'debug' : 'release',
-        appVersionGetter: () => appVersion,
         signaturePublicKeysB64: const {signingKeyId: signingPubB64},
         // AnyLink 目前无 CDN：返回 null 即「无远程配置」，引擎回退
         // 已验签的本地缓存，最后兜底内置包。接真实下发时在这里请求

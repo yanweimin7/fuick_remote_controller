@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.anylink.app">
 
     <!-- Network Permissions -->
@@ -23,6 +24,12 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
+
+    <!-- 通过本机无线调试一次性授权后，可直接写入无障碍开关。
+         该权限只能由 adb shell 授予，不会弹运行时权限框。 -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
 
     <!-- Storage Permissions (For Debugging) -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />

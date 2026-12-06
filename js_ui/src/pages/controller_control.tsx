@@ -3,38 +3,45 @@ import {
   Column,
   Text,
   Container,
-  Button,
   Row,
   Icon,
   GestureDetector,
-  Image,
   CircularProgressIndicator,
   Scaffold,
-  AppBar,
   SizedBox,
   Expanded,
   Stack,
   Positioned,
   useNavigator,
-  PointerListener,
   ClipRRect,
 } from "fuickjs";
 import { VisibilityDetector } from "@fuickjs-community/visibility_detector";
-import { NetworkService } from "../services/network_service";
 import { ControlService } from "../services/control_service";
-import { ScreenCaptureService } from "../services/screen_capture_service";
+import { SystemUiService } from "../services/system_ui_service";
 import { WebRTCService } from "../services/webrtc_service";
-import { DeviceInfo, ScreenFrame } from "../types";
+import { DeviceInfo } from "../types";
 
 // Custom WebRTC Video View Component
 const RTCVideoView = (props: any) => React.createElement("RTCVideoView", props);
+
+const C = {
+  bg: "#080C16",
+  panel: "#111A2ED9",
+  panelLine: "#FFFFFF14",
+  chip: "#FFFFFF14",
+  ink: "#E8EEF9",
+  inkSoft: "#7C8CA8",
+  accent: "#6366F1",
+  ok: "#34D399",
+  danger: "#F87171",
+};
+
+const deco = (d: Record<string, any>) => d as any;
 
 interface ControllerControlPageProps {
   device?: DeviceInfo;
   captureMode?: string;
 }
-
-const MANUAL_MODES = ["manual", undefined, ""];
 
 /** 摄像头画面默认镜像（前置），屏幕不镜像 */
 const isCamera = (id: string) => id === "camera";
@@ -65,15 +72,15 @@ const VideoStage = React.memo(
       />
       {/* 副画面 PiP：点击切换为主画面 */}
       {secondaryIds.map((id) => (
-        <Positioned key={id} right={12} top={12} width={96} height={160}>
+        <Positioned key={id} right={12} top={64} width={92} height={152}>
           <GestureDetector onTap={() => onSelectPrimary(id)}>
             {/* fuickjs 的 Container 不支持 overflow，BoxDecoration 也没有
                 clip 字段；圆角裁剪要用 ClipRRect，否则 PiP 会溢出圆角。 */}
-            <ClipRRect borderRadius={8} clipBehavior="antiAlias">
+            <ClipRRect borderRadius={12} clipBehavior="antiAlias">
               <Container
                 decoration={{
-                  border: { width: 2, color: "#FFFFFF66" },
-                  borderRadius: 8,
+                  border: { width: 1.5, color: "#FFFFFF4D" },
+                  borderRadius: 12,
                 }}
               >
                 <RTCVideoView
@@ -99,7 +106,6 @@ VideoStage.displayName = "VideoStage";
 
 interface FpsBadgeProps {
   enabled: boolean;
-  manual?: boolean;
 }
 
 /**
@@ -111,27 +117,12 @@ interface FpsBadgeProps {
  *
  * 把每秒变化的 FPS 收进本组件后，页面本身不再每秒重渲染，视频区保持稳定。
  */
-const FpsBadge = ({ enabled, manual }: FpsBadgeProps) => {
+const FpsBadge = ({ enabled }: FpsBadgeProps) => {
   const [fps, setFps] = useState(0);
-  const frameCount = useRef(0);
-  const lastTime = useRef(Date.now());
 
   useEffect(() => {
     if (!enabled) return;
-    // 手动模式：统计截图帧到达速率
-    if (manual) {
-      const unsubscribe = ScreenCaptureService.onScreenFrame(() => {
-        frameCount.current++;
-        const now = Date.now();
-        if (now - lastTime.current >= 1000) {
-          setFps(frameCount.current);
-          frameCount.current = 0;
-          lastTime.current = now;
-        }
-      });
-      return unsubscribe;
-    }
-    // WebRTC 模式：真实码流统计
+    // 真实码流统计：屏幕帧已统一走 RTP，不再有截图帧可统计
     const timer = setInterval(async () => {
       try {
         const stats = await WebRTCService.getStats();
@@ -143,41 +134,84 @@ const FpsBadge = ({ enabled, manual }: FpsBadgeProps) => {
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [enabled, manual]);
+  }, [enabled]);
 
   if (!enabled) return null;
-  return <Text text={`FPS: ${fps}`} color="#00FF00" fontSize={12} />;
+  return (
+    <Container
+      padding={{ left: 9, right: 10, top: 5, bottom: 5 }}
+      decoration={{ color: C.chip, borderRadius: 20 }}
+    >
+      <Row crossAxisAlignment="center">
+        <Container
+          width={6}
+          height={6}
+          decoration={{ color: fps > 0 ? C.ok : C.inkSoft, borderRadius: 3 }}
+        />
+        <SizedBox width={6} />
+        <Text
+          text={`${fps} FPS`}
+          fontSize={10}
+          fontWeight="w700"
+          color={C.ink}
+        />
+      </Row>
+    </Container>
+  );
 };
 
 FpsBadge.displayName = "FpsBadge";
 
+interface DockItemProps {
+  icon: string;
+  label: string;
+  onTap: () => void;
+}
+
+/** 底部控制条上的单个动作。图标在上、文字在下，命中区域整块可点。 */
+function DockItem({ icon, label, onTap }: DockItemProps) {
+  return (
+    <Expanded>
+      <GestureDetector onTap={onTap}>
+        <Container padding={{ top: 8, bottom: 8 }} alignment="center">
+          <Icon name={icon} size={21} color={C.ink} />
+          <SizedBox height={4} />
+          <Text
+            text={label}
+            fontSize={10}
+            fontWeight="w600"
+            color={C.inkSoft}
+          />
+        </Container>
+      </GestureDetector>
+    </Expanded>
+  );
+}
+
+// DockItem 内用到了 Expanded，已在顶部引入
+
 export default function ControllerControlPage(props: ControllerControlPageProps) {
   const { device, captureMode } = props;
-  // manual = 旧截图通道；其余走 WebRTC 实时流
-  const isManual = MANUAL_MODES.includes(captureMode as any);
-  const isWebRTC = !isManual;
   const navigator = useNavigator();
   const [error, setError] = useState<string | null>(null);
-  const [screenImage, setScreenImage] = useState<string | null>(null);
   const [screenSize, setScreenSize] = useState({ width: 0, height: 0 });
-  const [originalScreenSize, setOriginalScreenSize] = useState({ width: 0, height: 0 });
   const [localSize, setLocalSize] = useState({ width: 0, height: 0 });
   const [showControls, setShowControls] = useState(true);
 
-  // WebRTC 模式下已就绪的远端流；空数组表示尚未收到
+  // 远端已就绪的流；空数组表示尚未收到
   const [streamIds, setStreamIds] = useState<string[]>([]);
   // 主画面（点击缩略图可切换），其余作为 PiP 小窗
   const [primaryId, setPrimaryId] = useState<string | null>(null);
 
-  const touchStartPos = useRef({ x: 0, y: 0 });
-  const viewRef = useRef<any>(null);
-
   // 主画面默认取第一路；小窗 = 其余
-  const activePrimary = primaryId && streamIds.includes(primaryId) ? primaryId : streamIds[0] ?? null;
+  const activePrimary =
+    primaryId && streamIds.includes(primaryId) ? primaryId : streamIds[0] ?? null;
   const secondaryIds = streamIds.filter((id) => id !== activePrimary);
 
   useEffect(() => {
-    if (isManual) return;
+    // 本页是深色底，状态栏图标必须转浅色；离开时还原，否则回到浅色首页
+    // 会变成「浅色图标压在浅色背景上」。
+    SystemUiService.setDark(true);
 
     // 远端流就绪通知 —— 决定渲染几路画面
     const unsubscribeStreams = ControlService.onRemoteStreams((ids) => {
@@ -186,371 +220,430 @@ export default function ControllerControlPage(props: ControllerControlPageProps)
 
     return () => {
       unsubscribeStreams();
+      SystemUiService.setDark(false);
     };
-  }, [isManual]);
+  }, []);
 
   useEffect(() => {
-    // 手动模式：订阅截图帧
-    const unsubscribe = isManual
-      ? ScreenCaptureService.onScreenFrame((frame: ScreenFrame) => {
-          if (frame.data) {
-            const cleanData = frame.data.replace(/[\r\n]/g, "");
-            setScreenImage(cleanData);
-          }
-
-          // 先收窄成 const 再进 updater 闭包：TS 的类型收窄不会跨闭包保留到
-          // 回调参数上，直接在闭包里读 frame.width 会退化成 number | undefined。
-          const w = frame.width;
-          const h = frame.height;
-          if (typeof w === "number" && typeof h === "number") {
-            setScreenSize((prev) =>
-              prev.width === w && prev.height === h
-                ? prev
-                : { width: w, height: h }
-            );
-          }
-
-          const ow = frame.originalWidth;
-          const oh = frame.originalHeight;
-          if (typeof ow === "number" && typeof oh === "number") {
-            setOriginalScreenSize((prev) =>
-              prev.width === ow && prev.height === oh
-                ? prev
-                : { width: ow, height: oh }
-            );
-          }
-        })
-      : () => {};
-
-    const unsubscribeInfo = isManual
-      ? ControlService.onScreenInfo((info: any) => {
-          if (typeof info.width === "number" && typeof info.height === "number") {
-            setScreenSize({ width: info.width, height: info.height });
-            setOriginalScreenSize({ width: info.width, height: info.height });
-          }
-        })
-      : () => {};
-
-    // 连接状态 → 建立/销毁 PeerConnection
-    const unsubscribeState = ControlService.onConnectionStateChange((state, data) => {
-      if (state === "connected") {
-        // 受控端在此收到 controller 指定的采集源
-        if (device?.ip !== "P2P") {
-          WebRTCService.startCall(true, captureMode);
-        }
-      } else {
-        setError("连接中断");
-        WebRTCService.stopCall();
-        setStreamIds([]);
+    // 受控端在 DataChannel 打开时下发真实屏幕尺寸，控制端据此做坐标换算。
+    //
+    // 这条订阅必须**无条件**建立。之前只在 manual 模式下订阅，导致 WebRTC
+    // （默认模式）下 screenSize 恒为 0，坐标守卫直接短路 ——
+    // 表现为「画面能看，但点了完全没反应」。
+    const unsubscribeInfo = ControlService.onScreenInfo((info: any) => {
+      if (typeof info.width === "number" && typeof info.height === "number") {
+        setScreenSize({ width: info.width, height: info.height });
       }
     });
 
+    // 补拉一次：DataChannel 打开时下发的 screen_info 可能早于本页挂载，
+    // 事件不会重放，不拉取就会一直拿不到屏幕尺寸，点击全部落空。
+    ControlService.getScreenInfo()
+      .then((info) => {
+        if (info) setScreenSize({ width: info.width, height: info.height });
+      })
+      .catch((e) => console.error("getScreenInfo failed:", e));
+
+    // 连接状态 → 销毁 PeerConnection。
+    //
+    // connected 只表示 DataChannel 已打开：会话的 startCall 由 Dart
+    // SignalingService 在拨号/接受 offer 时统一发起，这里绝不能再调一次，
+    // 否则会把已建立的 PeerConnection 拆掉重建，媒体和控制通道全部中断。
+    const unsubscribeState = ControlService.onConnectionStateChange((state) => {
+      if (state === "connected") return;
+      // 具体结束原因（如「对方拒绝」）先到，disconnected 随后到达；
+      // 保留第一条更有信息量的文案。
+      setError((prev) => prev ?? "连接已中断");
+      WebRTCService.stopCall();
+      setStreamIds([]);
+    });
+
+    // 主叫端：被拒时给明确提示，不用等随后到达的 disconnected 覆盖成通用文案。
+    const unsubscribeRejected = ControlService.onControlRejected(() => {
+      setError("对方拒绝了连接请求");
+      setStreamIds([]);
+    });
+
+    // 拒绝/超时可能在本次页面 push 完成前就结束会话，事件不会重放。
+    // 挂载后主动查一次状态，避免控制页永远停在「正在接收画面」。
+    ControlService.getSessionState()
+      .then((state) => {
+        if (state === "idle" || state === "closing") {
+          setError((prev) => prev ?? "连接已中断");
+        }
+      })
+      .catch((e) => console.error("getSessionState failed:", e));
+
     return () => {
-      unsubscribe();
       unsubscribeInfo();
       unsubscribeState();
-      if (!isManual) {
-        WebRTCService.stopCall();
-        setStreamIds([]);
-      }
+      unsubscribeRejected();
+      WebRTCService.stopCall();
+      setStreamIds([]);
       ControlService.disconnect();
     };
-  }, [device, captureMode, isManual]);
+  }, [device, captureMode]);
 
-  // Handle touch events - Map coordinates to the controlled device screen
-  const handlePointerDown = (e: any) => {
-    if (localSize.width && localSize.height && screenSize.width && screenSize.height) {
-      // Calculate scale to fit (contain)
-      const scaleX = localSize.width / screenSize.width;
-      const scaleY = localSize.height / screenSize.height;
-      const scale = Math.min(scaleX, scaleY);
-
-      const renderedW = screenSize.width * scale;
-      const renderedH = screenSize.height * scale;
-
-      const offsetX = (localSize.width - renderedW) / 2;
-      const offsetY = (localSize.height - renderedH) / 2;
-
-      // Local position relative to the container
-      const localX = e.localPosition.dx;
-      const localY = e.localPosition.dy;
-
-      // Map to remote coordinates
-      let remoteX = (localX - offsetX) / scale;
-      let remoteY = (localY - offsetY) / scale;
-
-      // Scale to original screen size if available
-      if (originalScreenSize.width && originalScreenSize.height) {
-        remoteX = remoteX * (originalScreenSize.width / screenSize.width);
-        remoteY = remoteY * (originalScreenSize.height / screenSize.height);
-      } else {
-        remoteX = remoteX * 2;
-        remoteY = remoteY * 2;
-      }
-
-      touchStartPos.current = { x: remoteX, y: remoteY };
+  /**
+   * 本地触点 → 归一化坐标（0..1）。
+   *
+   * 只处理 contain 适配的居中留边，不做任何像素换算：受控端会用自己的真实
+   * 屏幕尺寸还原。这样旋转、分辨率变化、缩放显示都无需重新协商，也不会再出现
+   * 「按 2 倍像素比硬编码」那类偏移。
+   */
+  const toNormalized = (localX: number, localY: number) => {
+    if (!localSize.width || !localSize.height || !screenSize.width || !screenSize.height) {
+      return null;
     }
-  };
-
-  const handlePointerUp = async (e: any) => {
-    if (localSize.width && localSize.height && screenSize.width && screenSize.height) {
-      // Calculate scale to fit (contain)
-      const scaleX = localSize.width / screenSize.width;
-      const scaleY = localSize.height / screenSize.height;
-      const scale = Math.min(scaleX, scaleY);
-
-      const renderedW = screenSize.width * scale;
-      const renderedH = screenSize.height * scale;
-
-      const offsetX = (localSize.width - renderedW) / 2;
-      const offsetY = (localSize.height - renderedH) / 2;
-
-      // Local position relative to the container
-      const localX = e.localPosition.dx;
-      const localY = e.localPosition.dy;
-
-      // Map to remote coordinates
-      let remoteX = (localX - offsetX) / scale;
-      let remoteY = (localY - offsetY) / scale;
-
-      // Scale to original screen size if available
-      if (originalScreenSize.width && originalScreenSize.height) {
-        remoteX = remoteX * (originalScreenSize.width / screenSize.width);
-        remoteY = remoteY * (originalScreenSize.height / screenSize.height);
-      } else {
-        remoteX = remoteX * 2;
-        remoteY = remoteY * 2;
-      }
-
-      const startX = touchStartPos.current.x;
-      const startY = touchStartPos.current.y;
-
-      const distance = Math.sqrt(
-        Math.pow(remoteX - startX, 2) + Math.pow(remoteY - startY, 2)
-      );
-
-      if (distance < 10) {
-        // Click
-        await sendClick(remoteX, remoteY);
-      } else {
-        // Swipe
-        await sendSwipe(startX, startY, remoteX, remoteY);
-      }
+    const aspect = screenSize.width / screenSize.height;
+    let renderW = localSize.width;
+    let renderH = localSize.width / aspect;
+    if (renderH > localSize.height) {
+      renderH = localSize.height;
+      renderW = localSize.height * aspect;
     }
+    const offsetX = (localSize.width - renderW) / 2;
+    const offsetY = (localSize.height - renderH) / 2;
+
+    const u = (localX - offsetX) / renderW;
+    const v = (localY - offsetY) / renderH;
+    return {
+      u: Math.min(1, Math.max(0, u)),
+      v: Math.min(1, Math.max(0, v)),
+    };
   };
 
-  const sendClick = async (x: number, y: number) => {
-    await ControlService.sendClick(x, y);
+  const tapPoint = useRef<{ u: number; v: number } | null>(null);
+
+  /**
+   * 手势会话状态。
+   *
+   * 只用 scale 这一套识别器：Flutter 明确禁止 pan + scale 同时挂载
+   * （scale 是 pan 的超集，会直接抛 "Incorrect GestureDetector arguments"）。
+   * 因此单指拖动和双指缩放都在 scale 回调里按 pointerCount 分流。
+   */
+  const gesture = useRef<{
+    startU: number;
+    startV: number;
+    lastU: number;
+    lastV: number;
+    startX: number;
+    startY: number;
+    pointerCount: number;
+    scale: number;
+    time: number;
+    dragging: boolean;
+  } | null>(null);
+
+  const lastMoveAt = useRef(0);
+
+  const handleTapDown = (e: any) => {
+    const p = toNormalized(e.dx, e.dy);
+    if (p) tapPoint.current = p;
   };
 
-  const sendSwipe = async (
-    startX: number,
-    startY: number,
-    endX: number,
-    endY: number
-  ) => {
-    await ControlService.sendSwipe(startX, startY, endX, endY, 300);
+  const handleTap = () => {
+    const p = tapPoint.current;
+    if (p) ControlService.sendClick(p.u, p.v);
+  };
+
+  const handleLongPress = () => {
+    const p = tapPoint.current;
+    if (p) ControlService.sendLongPress(p.u, p.v, 800);
+  };
+
+  const handleScaleStart = (e: any) => {
+    const p = toNormalized(e.focalX, e.focalY);
+    if (!p) return;
+    gesture.current = {
+      startU: p.u,
+      startV: p.v,
+      lastU: p.u,
+      lastV: p.v,
+      startX: e.focalX,
+      startY: e.focalY,
+      pointerCount: e.pointerCount ?? 1,
+      scale: 1,
+      time: Date.now(),
+      dragging: false,
+    };
+    lastMoveAt.current = 0;
+  };
+
+  const handleScaleUpdate = (e: any) => {
+    const g = gesture.current;
+    if (!g) return;
+
+    if (typeof e.scale === "number") g.scale = e.scale;
+    const count = e.pointerCount ?? 1;
+    if (count > g.pointerCount) g.pointerCount = count;
+
+    // 双指：交给 onScaleEnd 一次性发 zoom，不做实时跟随
+    if (count >= 2) return;
+
+    const p = toNormalized(e.focalX, e.focalY);
+    if (!p) return;
+    g.lastU = p.u;
+    g.lastV = p.v;
+
+    if (!g.dragging) {
+      // 位移超过 8px 才认定为拖拽，否则把这次手势留给 tap
+      const dx = Math.abs(e.focalX - g.startX);
+      const dy = Math.abs(e.focalY - g.startY);
+      if (dx < 8 && dy < 8) return;
+      g.dragging = true;
+      ControlService.sendDragStart(g.startU, g.startV);
+    }
+
+    // 40ms 节流：拖拽坐标要走网络，发太密只会让接收端队列积压
+    const now = Date.now();
+    if (now - lastMoveAt.current < 40) return;
+    lastMoveAt.current = now;
+
+    ControlService.sendDragMove(p.u, p.v);
+  };
+
+  const handleScaleEnd = () => {
+    const g = gesture.current;
+    gesture.current = null;
+    if (!g) return;
+
+    // 双指缩放：一次性成型。continueStroke 要求前后 stroke 数量一致，
+    // 无法在拖拽中途加手指，所以只能等手势结束再发一次 zoom。
+    if (g.pointerCount >= 2) {
+      if (Math.abs(g.scale - 1) < 0.15) return;
+      const startSpan = 0.2;
+      const endSpan = Math.min(0.9, Math.max(0.03, startSpan * g.scale));
+      const duration = Math.min(800, Math.max(120, Date.now() - g.time));
+      ControlService.sendPinch(g.startU, g.startV, startSpan, endSpan, duration);
+      return;
+    }
+
+    if (g.dragging) {
+      ControlService.sendDragEnd(g.lastU, g.lastV);
+    }
+    // 未拖动则什么都不做：点击由 onTap 负责
   };
 
   const handleBack = () => ControlService.sendBack();
   const handleHome = () => ControlService.sendHome();
   const handleRecent = () => ControlService.sendRecent();
 
-
   if (error) {
     return (
-      <Scaffold
-        appBar={
-          <AppBar
-            title={<Text text="连接错误" fontSize={20} fontWeight="bold" color="#FFFFFF" />}
-            leading={
-              <GestureDetector onTap={() => navigator.pop()}>
-                <Container padding={4}>
-                  <Icon name="arrow_back" size={24} color="#FFFFFF" />
-                </Container>
-              </GestureDetector>
-            }
-            backgroundColor="#F44336"
-          />
-        }
-      >
-        <Container color="#000000">
-          <Column
-            mainAxisAlignment="center"
-            crossAxisAlignment="center"
-            padding={32}
+      <Scaffold backgroundColor={C.bg}>
+        <Column
+          mainAxisAlignment="center"
+          crossAxisAlignment="center"
+          padding={32}
+        >
+          <Container
+            width={64}
+            height={64}
+            decoration={{ color: "#F871F81F", borderRadius: 22 }}
+            alignment="center"
           >
-            <Icon name="error" size={64} color="#F44336" />
-            <Text
-              text={error}
-              fontSize={16}
-              color="#FFFFFF"
-              margin={{ top: 16 }}
-            />
-            <Button
-              text="返回"
-              onTap={() => navigator.pop()}
-              margin={{ top: 24 }}
-            />
-            <Button
-              text="加载测试图片"
-              onTap={() => {
-                // Base64 for a 1x1 red pixel
-                const testImage = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-                setScreenImage(testImage);
-                setError(null);
-              }}
-              margin={{ top: 24 }}
-            />
-          </Column>
-        </Container>
+            <Icon name="link_off" size={28} color={C.danger} />
+          </Container>
+          <SizedBox height={18} />
+          <Text
+            text={error}
+            fontSize={16}
+            fontWeight="w800"
+            color={C.ink}
+          />
+          <SizedBox height={6} />
+          <Text
+            text="会话已结束，请返回重新连接"
+            fontSize={12}
+            color={C.inkSoft}
+          />
+          <GestureDetector onTap={() => navigator.pop()}>
+            <Container
+              margin={{ top: 26 }}
+              padding={{ left: 28, right: 28, top: 13, bottom: 13 }}
+              decoration={{ color: C.accent, borderRadius: 14 }}
+            >
+              <Text text="返回首页" fontSize={14} fontWeight="w800" color="#FFFFFF" />
+            </Container>
+          </GestureDetector>
+        </Column>
       </Scaffold>
     );
   }
 
   return (
-    <Scaffold
-      backgroundColor={isWebRTC ? "transparent" : undefined}
-      appBar={
-        showControls ? (
-          <AppBar
-            title={<Text text={device?.name || "AnyLink 远程"} fontSize={20} fontWeight="bold" color="#FFFFFF" />}
-            leading={
-              <GestureDetector onTap={() => navigator.pop()}>
-                <Container padding={4}>
-                  <Icon name="arrow_back" size={24} color="#FFFFFF" />
-                </Container>
-              </GestureDetector>
-            }
-            backgroundColor="#2563EB"
-          />
-        ) : undefined
-      }
-    >
+    <Scaffold backgroundColor={C.bg}>
       <Stack>
+        {/* 画面区：全屏，不留 AppBar 遮挡 */}
         <Positioned left={0} right={0} top={0} bottom={0}>
-          <Container color={isWebRTC ? "transparent" : "#000000"}>
-            <VisibilityDetector
-              onVisibilityChanged={(info) => {
-                if (info.size.width !== localSize.width || info.size.height !== localSize.height) {
-                  setLocalSize(info.size);
-                }
-              }}
+          <VisibilityDetector
+            onVisibilityChanged={(info) => {
+              if (
+                info.size.width !== localSize.width ||
+                info.size.height !== localSize.height
+              ) {
+                setLocalSize(info.size);
+              }
+            }}
+          >
+            <GestureDetector
+              onTapDown={(e: any) => handleTapDown(e)}
+              onTap={() => handleTap()}
+              onLongPress={() => handleLongPress()}
+              onScaleStart={(e: any) => handleScaleStart(e)}
+              onScaleUpdate={(e: any) => handleScaleUpdate(e)}
+              onScaleEnd={() => handleScaleEnd()}
             >
-              <PointerListener
-                onPointerDown={(e: any) => handlePointerDown(e)}
-                onPointerUp={(e: any) => handlePointerUp(e)}
+              <Container
+                alignment="center"
+                width={localSize.width || 300}
+                height={localSize.height || 600}
+                color="transparent"
               >
-                <Container alignment="center" width={localSize.width || 300} height={localSize.height || 600} color={isWebRTC ? "transparent" : "#333333"}>
-                  {isWebRTC ? (
-                    activePrimary ? (
-                      <VideoStage
-                        activePrimary={activePrimary}
-                        secondaryIds={secondaryIds}
-                        onSelectPrimary={setPrimaryId}
-                      />
-                    ) : (
-                      <Column mainAxisAlignment="center">
-                        <CircularProgressIndicator color="#2563EB" />
-                        <Text
-                          text="等待画面..."
-                          fontSize={14}
-                          color="#888888"
-                          margin={{ top: 16 }}
-                        />
-                      </Column>
-                    )
-                  ) : (
-                    screenImage ? (
-                      <Stack>
-                        <Image
-                          url={screenImage}
-                          fit="contain"
-                          width={localSize.width || 300}
-                          height={localSize.height || 600}
-                        />
-                      </Stack>
-                    ) : (
-                      <Column mainAxisAlignment="center">
-                        <CircularProgressIndicator color="#2563EB" />
-                        <Text
-                          text="等待画面..."
-                          fontSize={14}
-                          color="#888888"
-                          margin={{ top: 16 }}
-                        />
-                      </Column>
-                    )
-                  )}
-                </Container>
-              </PointerListener>
-            </VisibilityDetector>
-          </Container>
+                {activePrimary ? (
+                  <VideoStage
+                    activePrimary={activePrimary}
+                    secondaryIds={secondaryIds}
+                    onSelectPrimary={setPrimaryId}
+                  />
+                ) : (
+                  <Column mainAxisAlignment="center" crossAxisAlignment="center">
+                    <SizedBox width={26} height={26}>
+                      <CircularProgressIndicator color={C.accent} />
+                    </SizedBox>
+                    <SizedBox height={18} />
+                    <Text
+                      text="正在接收画面"
+                      fontSize={13}
+                      fontWeight="w600"
+                      color={C.inkSoft}
+                    />
+                    <SizedBox height={6} />
+                    <Text
+                      text="画面就绪后可直接点击操作"
+                      fontSize={11}
+                      color="#4A5872"
+                    />
+                  </Column>
+                )}
+              </Container>
+            </GestureDetector>
+          </VisibilityDetector>
         </Positioned>
 
-        {/* Control floating window */}
+        {/* 顶部悬浮信息条 */}
         {showControls && (
-          <Positioned bottom={40} left={20} right={20}>
-            <Column>
-              {/* FPS Display */}
-              <Container
-                margin={{ bottom: 10 }}
-                padding={4}
-                decoration={{ color: "#00000080", borderRadius: 4 }}
-                alignment="center"
-              >
-                <FpsBadge enabled={showControls} manual={isManual} />
-              </Container>
-
-              <Container
-                padding={12}
-                decoration={{
-                  color: "#00000080",
-                  borderRadius: 30,
-                }}
-              >
-                <Row mainAxisAlignment="spaceEvenly">
-                  <GestureDetector onTap={handleBack}>
-                    <Container padding={8}><Icon name="arrow_back" size={24} color="#FFFFFF" /></Container>
-                  </GestureDetector>
-                  <GestureDetector onTap={handleHome}>
-                    <Container padding={8}><Icon name="home" size={24} color="#FFFFFF" /></Container>
-                  </GestureDetector>
-                  <GestureDetector onTap={handleRecent}>
-                    <Container padding={8}><Icon name="apps" size={24} color="#FFFFFF" /></Container>
-                  </GestureDetector>
-                  <GestureDetector onTap={() => setShowControls(false)}>
+          <Positioned left={0} right={0} top={0}>
+            <Container
+              padding={{ left: 14, right: 14, top: 30, bottom: 12 }}
+              decoration={deco({
+                gradient: {
+                  type: "linear",
+                  colors: ["#080C16E6", "#080C1600"],
+                  begin: "topCenter",
+                  end: "bottomCenter",
+                },
+              })}
+            >
+              <Row mainAxisAlignment="spaceBetween" crossAxisAlignment="center">
+                <Row crossAxisAlignment="center">
+                  <GestureDetector onTap={() => navigator.pop()}>
                     <Container
-                      padding={8}
+                      width={34}
+                      height={34}
+                      decoration={{ color: C.chip, borderRadius: 12 }}
+                      alignment="center"
                     >
-                      <Icon name="close" size={24} color="#FFFFFF" />
+                      <Icon name="arrow_back" size={18} color={C.ink} />
                     </Container>
                   </GestureDetector>
+                  <SizedBox width={10} />
+                  <Column crossAxisAlignment="start">
+                    <Text
+                      text={device?.name || "远程设备"}
+                      fontSize={13}
+                      fontWeight="w800"
+                      color={C.ink}
+                      maxLines={1}
+                    />
+                    <SizedBox height={3} />
+                    <Row crossAxisAlignment="center">
+                      <Container
+                        width={5}
+                        height={5}
+                        decoration={{
+                          color: activePrimary ? C.ok : C.inkSoft,
+                          borderRadius: 3,
+                        }}
+                      />
+                      <SizedBox width={5} />
+                      <Text
+                        text={activePrimary ? "P2P 直连中" : "等待画面"}
+                        fontSize={10}
+                        fontWeight="w600"
+                        color={C.inkSoft}
+                      />
+                    </Row>
+                  </Column>
+                </Row>
+                <FpsBadge enabled={showControls} />
+              </Row>
+            </Container>
+          </Positioned>
+        )}
+
+        {/* 底部控制条 */}
+        {showControls && (
+          <Positioned left={14} right={14} bottom={26}>
+            <Column>
+              <Container
+                padding={{ left: 6, right: 6, top: 4, bottom: 4 }}
+                decoration={{
+                  color: C.panel,
+                  borderRadius: 24,
+                  border: { width: 1, color: C.panelLine },
+                  boxShadow: {
+                    color: "#00000066",
+                    blurRadius: 20,
+                    offset: { dx: 0, dy: 8 },
+                  },
+                }}
+              >
+                <Row>
+                  <DockItem icon="arrow_back" label="返回" onTap={handleBack} />
+                  <DockItem icon="home" label="主页" onTap={handleHome} />
+                  <DockItem icon="apps" label="多任务" onTap={handleRecent} />
+                  <DockItem
+                    icon="visibility_off"
+                    label="隐藏"
+                    onTap={() => setShowControls(false)}
+                  />
                 </Row>
               </Container>
             </Column>
           </Positioned>
         )}
 
-        {/* Show control button */}
+        {/* 收起态：右下角唤回 */}
         {!showControls && (
-          <Positioned bottom={40} right={20}>
+          <Positioned bottom={30} right={16}>
             <GestureDetector onTap={() => setShowControls(true)}>
               <Container
-                width={50}
-                height={50}
+                width={46}
+                height={46}
                 decoration={{
-                  color: "#1976D2",
-                  borderRadius: 25,
+                  color: C.accent,
+                  borderRadius: 23,
                   boxShadow: {
-                    color: "#00000040",
-                    blurRadius: 8,
-                    offset: { dx: 0, dy: 4 },
+                    color: "#00000066",
+                    blurRadius: 14,
+                    offset: { dx: 0, dy: 6 },
                   },
                 }}
                 alignment="center"
               >
-                <Icon name="settings" size={24} color="#FFFFFF" />
+                <Icon name="settings" size={20} color="#FFFFFF" />
               </Container>
             </GestureDetector>
           </Positioned>
